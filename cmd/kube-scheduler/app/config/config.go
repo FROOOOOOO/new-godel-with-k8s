@@ -25,6 +25,10 @@ import (
 	"k8s.io/kubernetes/godel-pkg/scheduler/apis/config"
 	//-------------------------------------------------------------------------------
 
+	// ParSync: para-sched-api 客户端和 Informer
+	paraschedclientset "github.com/frooooooo/para-sched-api/generated/clientset/versioned"
+	paraschedinformers "github.com/frooooooo/para-sched-api/generated/informers/externalversions"
+
 	apiserver "k8s.io/apiserver/pkg/server"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/informers"
@@ -43,6 +47,10 @@ type Config struct {
 	// GodelCrdInformerFactory 是 Godel 自定义资源的 SharedInformer 工厂，用于监听和缓存 Godel CRD 资源的变化。
 	GodelCrdInformerFactory crdinformers.SharedInformerFactory
 	GodelComponentConfig    config.GodelSchedulerConfiguration
+
+	// ParSync: para-sched-api 客户端和 Informer 工厂
+	ParSchedClient         paraschedclientset.Interface
+	ParSchedInformerFactory paraschedinformers.SharedInformerFactory
 	//------------------------------------------------------------------
 	// ComponentConfig is the scheduler server's configuration object.
 	ComponentConfig kubeschedulerconfig.KubeSchedulerConfiguration

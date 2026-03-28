@@ -26,7 +26,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	componentbaseconfig "k8s.io/component-base/config/v1alpha1"
 
-
 	"sigs.k8s.io/yaml"
 )
 
@@ -124,6 +123,20 @@ const (
 	DefaultMaxWaitingDeletionDuration = 120
 
 	DefaultReservationTimeOutSeconds = 60
+
+	// DefaultParSyncHeartbeatSeconds is the default heartbeat interval for ParSync.
+	DefaultParSyncHeartbeatSeconds = 5
+	// DefaultParSyncReportSeconds is the default stats report interval for ParSync.
+	DefaultParSyncReportSeconds = 10
+
+	// DefaultCandidateK is the default number of candidate nodes.
+	DefaultCandidateK = 3
+	// DefaultCandidateMin is the minimum number of candidates.
+	DefaultCandidateMin = 1
+	// DefaultCandidateMax is the maximum number of candidates.
+	DefaultCandidateMax = 10
+	// DefaultCandidateScoreThreshold is the default score threshold (0-100).
+	DefaultCandidateScoreThreshold = 80
 )
 
 var DefaultBindAddress = net.JoinHostPort(DefaultGodelSchedulerAddress, strconv.Itoa(DefaultInsecureSchedulerPort))
@@ -162,8 +175,6 @@ type GodelSchedulerConfiguration struct {
 	// scheduler, binder) will not accept a pod, unless pod.Spec.SchedulerName == SchedulerName
 	SchedulerName *string
 
-
-
 	SubClusterKey *string
 	// reserved resources will be released after a period of time.
 	ReservationTimeOutSeconds int64
@@ -175,6 +186,50 @@ type GodelSchedulerConfiguration struct {
 	// with the "default-scheduler" profile, if present here.
 	DefaultProfile     *GodelSchedulerProfile
 	SubClusterProfiles []GodelSchedulerProfile
+
+	// ---- Multi-Candidate / ParSync configuration ----
+
+	// EnableMultiCandidate enables multi-candidate node selection using scheduler-lib's
+	// CandidateSelector. This is orthogonal to EnableParSync: multi-candidate selection
+	// works without partition sync (using default stats), and partition sync works without
+	// multi-candidate selection (only syncing state).
+	EnableMultiCandidate bool
+
+	// EnableParSync enables ParSync partition synchronization. When combined with
+	// EnableMultiCandidate, the CandidateSelector is enhanced with partition freshness
+	// and cross-scheduler adoption statistics. When used alone, only partition state
+	// sync is active (useful for state replication without changing candidate selection).
+	EnableParSync bool
+
+	// ParSyncSchedulerName is the name used to look up the SchedulerAssignment CRD.
+	// Defaults to GodelSchedulerName if empty.
+	ParSyncSchedulerName string
+	// ParSyncHeartbeatSeconds is the interval for heartbeat reporting. Defaults to 5.
+	ParSyncHeartbeatSeconds int64
+	// ParSyncReportSeconds is the interval for stats reporting to CRD. Defaults to 10.
+	ParSyncReportSeconds int64
+
+	// ---- Multi-Candidate detail configuration ----
+
+	// CandidateDefaultK is the default number of candidate nodes to select. Defaults to 3.
+	CandidateDefaultK int
+	// CandidateMinCount is the minimum number of candidates. Defaults to 1.
+	CandidateMinCount int
+	// CandidateMaxCount is the maximum number of candidates. Defaults to 10.
+	CandidateMaxCount int
+	// CandidateScoreThreshold is the score threshold (0-100) for candidate filtering. Defaults to 80.
+	CandidateScoreThreshold int
+	// CandidateMinScoreDiff is the minimum score difference between adjacent candidates.
+	// Set to 0 to disable (useful for homogeneous clusters). Defaults to -1 (use scheduler-lib default of 2).
+	CandidateMinScoreDiff int
+	// CandidateEnableProbabilityRanking enables probability-based ranking among candidates.
+	CandidateEnableProbabilityRanking bool
+	// CandidateEnableDynamicK enables dynamic adjustment of K based on conflict rate.
+	CandidateEnableDynamicK bool
+	// CandidateHighPriorityExtraK adds extra candidates for high-priority pods. Defaults to 0.
+	CandidateHighPriorityExtraK int
+	// CandidateSelectionStrategy is the strategy for selecting among candidates (e.g. "best", "random").
+	CandidateSelectionStrategy string
 }
 
 // GodelSchedulerProfile is a scheduling profile.
@@ -302,8 +357,6 @@ type PluginConfig struct {
 	// Args defines the arguments passed to the plugins at the time of initialization. Args can have arbitrary structure.
 	Args runtime.RawExtension `json:"args,omitempty"`
 }
-
-
 
 func (c *PluginConfig) EncodeNestedObjects(e runtime.Encoder) error {
 	if c.Args.Object == nil {

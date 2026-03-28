@@ -308,6 +308,22 @@ func SetDefaults_GodelSchedulerConfiguration(obj *godelschedulerconfig.GodelSche
 			}
 		}
 	}
+
+	// 6. Multi-Candidate detail defaults
+	{
+		if obj.CandidateDefaultK <= 0 {
+			obj.CandidateDefaultK = godelschedulerconfig.DefaultCandidateK
+		}
+		if obj.CandidateMinCount <= 0 {
+			obj.CandidateMinCount = godelschedulerconfig.DefaultCandidateMin
+		}
+		if obj.CandidateMaxCount <= 0 {
+			obj.CandidateMaxCount = godelschedulerconfig.DefaultCandidateMax
+		}
+		if obj.CandidateScoreThreshold <= 0 || obj.CandidateScoreThreshold > 100 {
+			obj.CandidateScoreThreshold = godelschedulerconfig.DefaultCandidateScoreThreshold
+		}
+	}
 }
 
 func createNewClients(config Godelcomponentbaseconfig.ClientConnectionConfiguration, masterOverride string, timeout time.Duration) (clientset.Interface, clientset.Interface, clientset.Interface, godelclient.Interface, error) {
@@ -530,11 +546,61 @@ func (o *Options) initFlags() {
 	o.Metrics.AddFlags(nfs.FlagSet("metrics"))
 	o.Logs.AddFlags(nfs.FlagSet("logs"))
 
+	// ---- Para-Sched flags ----
+	parasched := nfs.FlagSet("para-sched")
+	parasched.StringVar(&o.GodelComponentConfig.GodelSchedulerName, "godel-scheduler-name", "",
+		"Name of this scheduler instance registered with Godel Dispatcher. Each instance must have a unique name. "+
+			"Defaults to 'my-cus-k8smy-cus-godel-scheduler' if empty.")
+	parasched.BoolVar(&o.GodelComponentConfig.EnableMultiCandidate, "enable-multi-candidate", false,
+		"Enable multi-candidate node selection using scheduler-lib's CandidateSelector.")
+	parasched.BoolVar(&o.GodelComponentConfig.EnableParSync, "enable-parsync", false,
+		"Enable ParSync partition synchronization for cross-scheduler state replication.")
+	parasched.StringVar(&o.GodelComponentConfig.ParSyncSchedulerName, "parsync-scheduler-name", "",
+		"Name used to look up the SchedulerAssignment CRD. Defaults to GodelSchedulerName if empty.")
+	parasched.Int64Var(&o.GodelComponentConfig.ParSyncHeartbeatSeconds, "parsync-heartbeat-seconds", 0,
+		"Interval in seconds for ParSync heartbeat reporting. Defaults to 5 if 0 or negative.")
+	parasched.Int64Var(&o.GodelComponentConfig.ParSyncReportSeconds, "parsync-report-seconds", 0,
+		"Interval in seconds for ParSync stats reporting to CRD. Defaults to 10 if 0 or negative.")
+	parasched.IntVar(&o.GodelComponentConfig.CandidateDefaultK, "candidate-default-k", 0,
+		"Default number of candidate nodes to select. Defaults to 3 if 0 or negative.")
+	parasched.IntVar(&o.GodelComponentConfig.CandidateMinCount, "candidate-min-count", 0,
+		"Minimum number of candidate nodes. Defaults to 1 if 0 or negative.")
+	parasched.IntVar(&o.GodelComponentConfig.CandidateMaxCount, "candidate-max-count", 0,
+		"Maximum number of candidate nodes. Defaults to 10 if 0 or negative.")
+	parasched.IntVar(&o.GodelComponentConfig.CandidateScoreThreshold, "candidate-score-threshold", 0,
+		"Score threshold (0-100) for candidate filtering. Defaults to 80 if 0 or negative.")
+	parasched.BoolVar(&o.GodelComponentConfig.CandidateEnableProbabilityRanking, "candidate-enable-probability-ranking", false,
+		"Enable probability-based ranking among candidates.")
+	parasched.BoolVar(&o.GodelComponentConfig.CandidateEnableDynamicK, "candidate-enable-dynamic-k", false,
+		"Enable dynamic adjustment of K based on conflict rate.")
+	parasched.IntVar(&o.GodelComponentConfig.CandidateHighPriorityExtraK, "candidate-high-priority-extra-k", 0,
+		"Extra candidate count for high-priority pods.")
+	parasched.IntVar(&o.GodelComponentConfig.CandidateMinScoreDiff, "candidate-min-score-diff", -1,
+		"Minimum score difference between adjacent candidates. 0 disables the filter (useful for homogeneous clusters). -1 uses scheduler-lib default.")
+	parasched.StringVar(&o.GodelComponentConfig.CandidateSelectionStrategy, "candidate-selection-strategy", "",
+		"Strategy for selecting among candidates (e.g. 'best', 'random').")
+
 	o.Flags = &nfs
 }
 
 // ApplyTo applies the scheduler options to the given scheduler app configuration.
 func (o *Options) ApplyTo(c *schedulerappconfig.Config) error {
+	// 对 para-sched 零值字段重新应用默认值（CLI flag 默认值为零值，未显式设置时需要回退到代码默认值）
+	if len(o.GodelComponentConfig.GodelSchedulerName) == 0 {
+		o.GodelComponentConfig.GodelSchedulerName = "my-cus-k8s" + DefaultGodelSchedulerName
+	}
+	if o.GodelComponentConfig.CandidateDefaultK <= 0 {
+		o.GodelComponentConfig.CandidateDefaultK = godelschedulerconfig.DefaultCandidateK
+	}
+	if o.GodelComponentConfig.CandidateMinCount <= 0 {
+		o.GodelComponentConfig.CandidateMinCount = godelschedulerconfig.DefaultCandidateMin
+	}
+	if o.GodelComponentConfig.CandidateMaxCount <= 0 {
+		o.GodelComponentConfig.CandidateMaxCount = godelschedulerconfig.DefaultCandidateMax
+	}
+	if o.GodelComponentConfig.CandidateScoreThreshold <= 0 || o.GodelComponentConfig.CandidateScoreThreshold > 100 {
+		o.GodelComponentConfig.CandidateScoreThreshold = godelschedulerconfig.DefaultCandidateScoreThreshold
+	}
 	klog.InfoS("最开始的选项配置中o.GodelComponentConfig.SchedulerName", "name", *o.GodelComponentConfig.SchedulerName)
 	if len(o.ConfigFile) == 0 {
 		// If the --config arg is not specified, honor the deprecated as well as leader election CLI args.

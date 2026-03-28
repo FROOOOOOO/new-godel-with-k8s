@@ -41,6 +41,7 @@ import (
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+
 	//"k8s.io/client-go/tools/leaderelection"
 	cliflag "k8s.io/component-base/cli/flag"
 	"k8s.io/component-base/cli/globalflag"
@@ -51,6 +52,10 @@ import (
 	"k8s.io/component-base/version"
 	"k8s.io/component-base/version/verflag"
 	"k8s.io/klog/v2"
+
+	paraschedclientset "github.com/frooooooo/para-sched-api/generated/clientset/versioned"
+	paraschedinformers "github.com/frooooooo/para-sched-api/generated/informers/externalversions"
+
 	schedulerserverconfig "k8s.io/kubernetes/cmd/kube-scheduler/app/config"
 	"k8s.io/kubernetes/cmd/kube-scheduler/app/options"
 	"k8s.io/kubernetes/pkg/scheduler"
@@ -178,6 +183,14 @@ func Run(ctx context.Context, cc *schedulerserverconfig.CompletedConfig, sched *
 	cc.GodelCrdInformerFactory.WaitForCacheSync(ctx.Done())
 	klog.Info("crd-informer同步完成")
 
+	// 启动 ParSync informer 工厂（如果启用）
+	if cc.ParSchedInformerFactory != nil {
+		klog.Info("启动 para-sched informer 同步")
+		cc.ParSchedInformerFactory.Start(ctx.Done())
+		cc.ParSchedInformerFactory.WaitForCacheSync(ctx.Done())
+		klog.Info("para-sched informer 同步完成")
+	}
+
 	// 运行调度器
 	sched.Run(ctx)
 	return fmt.Errorf("finished without leader elect")
@@ -263,6 +276,18 @@ func Setup(ctx context.Context, opts *options.Options, outOfTreeRegistryOptions 
 	// Get the completed config
 	cc := c.Complete()
 
+	// ParSync: 如果启用分区同步，创建 para-sched-api 客户端和 Informer 工厂
+	// （纯多候选模式不需要 para-sched-api，可以本地运行）
+	if cc.GodelComponentConfig.EnableParSync && cc.KubeConfig != nil {
+		parSchedClient, parErr := paraschedclientset.NewForConfig(cc.KubeConfig)
+		if parErr != nil {
+			return nil, nil, fmt.Errorf("failed to create para-sched-api client: %v", parErr)
+		}
+		cc.ParSchedClient = parSchedClient
+		cc.ParSchedInformerFactory = paraschedinformers.NewSharedInformerFactory(parSchedClient, 0)
+		klog.InfoS("ParSync enabled, para-sched-api client created")
+	}
+
 	outOfTreeRegistry := make(runtime.Registry)
 	for _, option := range outOfTreeRegistryOptions {
 		if err := option(outOfTreeRegistry); err != nil {
@@ -280,6 +305,11 @@ func Setup(ctx context.Context, opts *options.Options, outOfTreeRegistryOptions 
 		cc.GodelComponentConfig.SchedulerName,
 		cc.GodelCrdClient,
 		cc.GodelCrdInformerFactory,
+		// ParSync parameters
+		cc.ParSchedClient,
+		cc.ParSchedInformerFactory,
+		&cc.GodelComponentConfig,
+		// end ParSync parameters
 		cc.Client,
 		cc.InformerFactory,
 		cc.DynInformerFactory,

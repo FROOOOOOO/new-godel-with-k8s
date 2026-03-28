@@ -20,8 +20,6 @@ import (
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-
-	"github.com/kubewharf/katalyst-api/pkg/consts"
 )
 
 // +genclient
@@ -30,7 +28,7 @@ import (
 // +kubebuilder:resource:scope=Cluster,shortName=kcnr
 // +kubebuilder:subresource:status
 
-// CustomNodeResource captures information about a custom defined node resource, mainly focus on static attributes and resources
+// CustomNodeResource captures information about a custom defined node resource
 // CustomNodeResource objects are non-namespaced.
 type CustomNodeResource struct {
 	metav1.TypeMeta `json:",inline"`
@@ -51,21 +49,33 @@ type CustomNodeResourceSpec struct {
 	// +optional
 	NodeResourceProperties []*Property `json:"nodeResourceProperties,omitempty"`
 
-	// Taints customized taint for katalyst, which affect pod scheduling
-	// based on their QoS levels and the specified taint's QoS level.
+	// customized taint for katalyst, which may affect partial tasks
 	// +optional
-	Taints []Taint `json:"taints,omitempty"`
+	Taints []*Taint `json:"taints,omitempty"`
 }
 
-// Taint wraps standard Kubernetes Taint with QoSLevel.
 type Taint struct {
-	// Taint is standard Kubernetes Taint
-	v1.Taint `json:",inline"`
-
-	// QoSLevel specifies the QoS level of pods that this taint applies to.
-	// +kubebuilder:validation:Enum=reclaimed_cores;shared_cores;dedicated_cores;system_cores
-	QoSLevel consts.QoSLevel `json:"qosLevel"`
+	// Required. The taint key to be applied to a node.
+	Key string `json:"key,omitempty"`
+	// Required. The taint value corresponding to the taint key.
+	// +optional
+	Value string `json:"value,omitempty"`
+	// Required. The effect of the taint on pods
+	// that do not tolerate the taint.
+	// Valid effects are NoScheduleForReclaimedTasks.
+	Effect TaintEffect `json:"effect,omitempty"`
 }
+
+type TaintEffect string
+
+const (
+	// TaintEffectNoScheduleForReclaimedTasks
+	// Do not allow new pods using reclaimed resources to schedule onto the node unless they tolerate the taint,
+	// but allow all pods submitted to Kubelet without going through the scheduler
+	// to start, and allow all already-running pods to continue running.
+	// Enforced by the scheduler.
+	TaintEffectNoScheduleForReclaimedTasks TaintEffect = "NoScheduleForReclaimedTasks"
+)
 
 type Property struct {
 	// property name
@@ -215,9 +225,6 @@ const (
 	// TopologyTypeNuma indicates numa-level topology
 	TopologyTypeNuma TopologyType = "Numa"
 
-	// TopologyTypeCacheGroup indicates cache-group-level topology
-	TopologyTypeCacheGroup TopologyType = "L3CacheGroup"
-
 	// TopologyTypeGPU indicates a zone for gpu device
 	TopologyTypeGPU TopologyType = "GPU"
 
@@ -231,40 +238,6 @@ type Resources struct {
 
 	// +optional
 	Capacity *v1.ResourceList `json:"capacity,omitempty"`
-
-	// ResourcePackages defines compute packages available on the node/numa.
-	// Concept:
-	//   - ResourcePackages are node/numa-oriented.
-	//   - A ResourcePackage represents a subdivision of the total node/numa resources into
-	//     standardized units. Each unit may define one or more resource dimensions
-	//     (e.g., CPU, memory, disk, network).
-	//   - Pods associated with a package must consume resources following the
-	//     same ratio. If a Pod is not bound to a package, it falls back to
-	//     the "default" package (or its variants: "default-1", "default-2").
-	// Difference vs ResourcePools:
-	//   - ResourcePackages: split all node/numa resources into standard shapes (abstracting
-	//     physical resources into units).
-	//   - ResourcePools: reserve/limit resources for a particular workload type.
-	// +optional
-	// +listMapKey=packageName
-	// +listType=map
-	ResourcePackages []ResourcePackage `json:"resourcePackages,omitempty"`
-
-	// ResourcePools defines pools of resources reserved for specific workloads.
-	// Concept:
-	//   - ResourcePools are workload-oriented.
-	//   - They allow a workload type (e.g. GPU jobs, latency-sensitive tasks) to
-	//     reserve a guaranteed amount of resources (via MinAllocatable) while
-	//     also optionally borrowing up to a maximum limit (via MaxAllocatable).
-	// Difference vs ResourcePackages:
-	//   - ResourcePools are for *workload reservations* (claiming resources for
-	//     certain job types).
-	//   - ResourcePackages are for *node subdivisions* (splitting all node resources into
-	//     standard allocation units).
-	// +optional
-	// +listMapKey=poolName
-	// +listType=map
-	ResourcePools []ResourcePool `json:"resourcePools,omitempty"`
 }
 
 // Attribute records the resource-specified info with name-value pairs
@@ -352,188 +325,4 @@ type NUMAMetricInfo struct {
 	NUMAId int `json:"numaId"`
 	// Usage contains the real-time resource usage for this NUMA node
 	Usage *ResourceMetric `json:"usage"`
-}
-
-// ResourcePackage represents a single compute package definition.
-// Concept:
-//   - A ResourcePackage subdivides the node/numa’s total resources into standardized units.
-//   - The most common naming convention is based on CPU:Memory ratio.
-//   - Example: "x2" means 1 core : 2 GiB memory, "x8" means 1 core : 8 GiB memory
-//   - In the future, packages may also define additional resource dimensions
-//     (e.g., local SSDs, network bandwidth, GPUs).
-//
-// Behavior:
-//   - Pods associated with this package must consume resources following the
-//     shape defined in Allocatable.
-//   - A special "default" resource package (or "default-N" variants) represents all
-//     remaining resources not explicitly assigned to a named resource package.
-//
-// Data source:
-//   - ResourcePackages are derived from metrics reported in a NodeProfileDescriptor CRD.
-//   - These metrics are aggregated (e.g., across NUMA nodes) to compute the
-//     Allocatable resources for each package.
-type ResourcePackage struct {
-	// PackageName is the identifier for this package, e.g. "x2", "x8".
-	// Rules:
-	// - Names like "default" or "default-N" (N = integer) are reserved identifiers
-	//   for the default package(s), which represent resources not explicitly
-	//   subdivided into other named packages.
-	// - Other names are user-defined and may follow any convention
-	//   (e.g., "x2", "x8").
-	PackageName string `json:"packageName"`
-
-	// Allocatable defines the total resources available for this package.
-	// Keys usually include "cpu" and "memory" (e.g. cpu: "64", memory: "128Gi").
-	Allocatable *v1.ResourceList `json:"allocatable,omitempty"`
-}
-
-// ResourcePool represents a pool of resources reserved for a specific workload type.
-// Concept:
-//   - A ResourcePool is workload-oriented. It defines a reserved or guaranteed
-//     set of resources and the possible upper bound for a workload (e.g., GPU workloads, latency-sensitive services).
-//   - Unlike ResourcePackages (which divide total node/numa resources into fixed CPU:Memory bundles),
-//     ResourcePools allow flexible reservation and borrowing of resources.
-//
-// Data source:
-//   - ResourcePools are derived from metrics reported in a NodeProfileDescriptor CRD.
-//   - These metrics are mapped into MinAllocatable/MaxAllocatable values.
-type ResourcePool struct {
-	// PoolName is the unique identifier of the resource pool.
-	PoolName string `json:"poolName"`
-
-	// MinAllocatable defines the minimum amount of resources *guaranteed* or reserved
-	// for this pool. This is the lower bound that the pool can always access.
-	// Interpretation:
-	//   - Acts like a reservation or guaranteed quota.
-	//   - Ensures workloads in this pool always get at least these resources.
-	MinAllocatable *v1.ResourceList `json:"minAllocatable,omitempty"`
-
-	// MaxAllocatable defines the maximum amount of resources this pool
-	// can consume, including any resources it may opportunistically
-	// borrowed from other pools.
-	// Interpretation:
-	//   - Acts like an upper bound / quota ceiling.
-	//   - Workloads in this pool cannot exceed this allocation, even if more
-	//     resources are available on the node.
-	//   - Supports resource sharing between pools, but with clear limits.
-	MaxAllocatable *v1.ResourceList `json:"maxAllocatable,omitempty"`
-}
-
-// +genclient
-// +genclient:nonNamespaced
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
-// +kubebuilder:resource:scope=Cluster,shortName=npd
-// +kubebuilder:subresource:status
-
-// NodeProfileDescriptor captures information about node, such as node-related metrics
-// NodeProfileDescriptor objects are non-namespaced.
-type NodeProfileDescriptor struct {
-	metav1.TypeMeta `json:",inline"`
-	// +optional
-	metav1.ObjectMeta `json:"metadata,omitempty"`
-
-	// Spec defines the behavior of a NodeProfileDescriptor.
-	// +optional
-	Spec NodeProfileDescriptorSpec `json:"spec,omitempty"`
-
-	// Status represents the current information about a NodeProfileDescriptor.
-	// This data may not be up-to-date.
-	// +optional
-	Status NodeProfileDescriptorStatus `json:"status,omitempty"`
-}
-
-type NodeProfileDescriptorSpec struct {
-}
-
-type NodeProfileDescriptorStatus struct {
-	// NodeMetrics contains the node-related metrics
-	// +optional
-	NodeMetrics []ScopedNodeMetrics `json:"nodeMetrics,omitempty"`
-
-	// PodMetrics contains the pod-related metrics
-	// +optional
-	PodMetrics []ScopedPodMetrics `json:"podMetrics,omitempty"`
-}
-
-type ScopedNodeMetrics struct {
-	// +optional
-	Scope string `json:"scope,omitempty"`
-
-	// +optional
-	Metrics []MetricValue `json:"metrics,omitempty"`
-}
-
-type ScopedPodMetrics struct {
-	// +optional
-	Scope string `json:"scope,omitempty"`
-
-	// +optional
-	PodMetrics []PodMetric `json:"podMetrics,omitempty"`
-}
-
-type PodMetric struct {
-	// +optional
-	Namespace string `json:"namespace,omitempty"`
-
-	// +optional
-	Name string `json:"name,omitempty"`
-
-	// +optional
-	Metrics []MetricValue `json:"metrics,omitempty"`
-}
-
-type Aggregator string
-
-const (
-	AggregatorAvg   Aggregator = "avg"
-	AggregatorMax   Aggregator = "max"
-	AggregatorMin   Aggregator = "min"
-	AggregatorCount Aggregator = "count"
-	AggregatorP99   Aggregator = "p99"
-	AggregatorP95   Aggregator = "p95"
-	AggregatorP90   Aggregator = "p90"
-)
-
-type MetricValue struct {
-	// the name of the metric
-	// +optional
-	MetricName string `json:"metricName,omitempty"`
-
-	// a set of labels that identify a single time series for the metric
-	// +optional
-	MetricLabels map[string]string `json:"metricLabels,omitempty"`
-
-	// indicates the time at which the metrics were produced
-	// +optional
-	Timestamp metav1.Time `json:"timestamp,omitempty"`
-
-	// the aggregator of the metric
-	// +optional
-	Aggregator *Aggregator `json:"aggregator,omitempty"`
-
-	// indicates the window ([Timestamp-Window, Timestamp]) from
-	// which these metrics were calculated, when returning rate
-	// metrics calculated from cumulative metrics (or zero for
-	// non-calculated instantaneous metrics).
-	// +optional
-	Window *metav1.Duration `json:"window,omitempty"`
-
-	// the value of the metric
-	// +optional
-	Value resource.Quantity `json:"value,omitempty"`
-}
-
-// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
-
-// NodeProfileDescriptorList is a collection of NodeProfileDescriptor objects.
-type NodeProfileDescriptorList struct {
-	metav1.TypeMeta `json:",inline"`
-
-	// Standard list metadata
-	// More info: https://git.k8s.io/community/contributors/devel/api-conventions.md#metadata
-	// +optional
-	metav1.ListMeta `json:"metadata,omitempty"`
-
-	// items is the list of CNRs
-	Items []NodeProfileDescriptor `json:"items"`
 }

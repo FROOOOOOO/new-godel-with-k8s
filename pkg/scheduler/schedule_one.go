@@ -20,7 +20,6 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
-	"sort"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -75,11 +74,14 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 	}
 	pod := podInfo.Pod
 
-	// --- Godel 调度器兼容性处理 ---
-	// 检查 Pod 是否指定了 "godel-scheduler" 作为其调度器。
-	// 如果是，则将其修改为 "default-scheduler"。
-	// 这通常是为了兼容或测试目的，将 Godel 调度器的 Pod 重定向到标准调度器。
-	if pod.Spec.SchedulerName == "godel-scheduler" {
+	// --- Godel Dispatcher 兼容性处理 ---
+	// Dispatcher 会将 pod.Spec.SchedulerName 改写为调度器实例名（如 "my-cus-k8smy-cus-godel-scheduler"），
+	// 但本调度器的 Profiles 只注册了 "default-scheduler"。
+	// 如果 pod 的 schedulerName 不在 Profiles 中，回退到 "default-scheduler" profile。
+	if _, ok := sched.Profiles[pod.Spec.SchedulerName]; !ok {
+		klog.V(4).InfoS("Pod schedulerName not in profiles, falling back to default-scheduler",
+			"pod", klog.KObj(pod),
+			"originalSchedulerName", pod.Spec.SchedulerName)
 		pod.Spec.SchedulerName = "default-scheduler"
 	}
 
@@ -197,7 +199,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 	// 如果假设失败。
 	if err != nil {
 		// Assume失败，记录冲突
-		sched.nodeHistoryManager.RecordConflict(scheduleResult.SuggestedHost)
+		sched.recordBindingConflict(scheduleResult.SuggestedHost)
 		// 记录调度错误指标。
 		metrics.PodScheduleError(fwk.ProfileName(), metrics.SinceInSeconds(start))
 		// 这很可能是重试逻辑中的 BUG。
@@ -214,7 +216,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 	// 这些插件通常用于为 Pod 预留节点上的资源（如 Volume、网络资源等）。
 	if sts := fwk.RunReservePluginsReserve(schedulingCycleCtx, state, assumedPod, scheduleResult.SuggestedHost); !sts.IsSuccess() {
 		// Reserve失败，记录冲突
-		sched.nodeHistoryManager.RecordConflict(scheduleResult.SuggestedHost)
+		sched.recordBindingConflict(scheduleResult.SuggestedHost)
 
 		// 如果有候选节点，尝试候选节点
 		if len(scheduleResult.CandidateNodes) > 1 {
@@ -246,7 +248,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 					if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 						klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 					}
-					sched.nodeHistoryManager.RecordConflict(candidateNode)
+					sched.recordBindingConflict(candidateNode)
 					// 继续尝试下一个候选节点或失败
 					metrics.PodScheduleError(fwk.ProfileName(), metrics.SinceInSeconds(start))
 					sched.handleSchedulingFailure(fwk, assumedPodInfo, permitStatus.AsError(), SchedulerError, clearNominatedNode)
@@ -288,7 +290,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 	// 如果 Permit 插件返回的状态不是 "Wait" 且不是成功。
 	if runPermitStatus.Code() != framework.Wait && !runPermitStatus.IsSuccess() {
 		// Permit失败，记录冲突
-		sched.nodeHistoryManager.RecordConflict(scheduleResult.SuggestedHost)
+		sched.recordBindingConflict(scheduleResult.SuggestedHost)
 		// 初始化失败原因。
 		var reason string
 		// 检查 Permit 插件返回的状态是否为 "Unschedulable"。
@@ -338,7 +340,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 		// 如果等待许可失败。
 		if !waitOnPermitStatus.IsSuccess() {
 			// WaitOnPermit失败，记录冲突
-			sched.nodeHistoryManager.RecordConflict(scheduleResult.SuggestedHost)
+			sched.recordBindingConflict(scheduleResult.SuggestedHost)
 			// 初始化失败原因。
 			var reason string
 			// 检查等待许可的状态是否为 "Unschedulable"。
@@ -379,7 +381,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 		// 如果 PreBind 插件执行失败。
 		if !preBindStatus.IsSuccess() {
 			// PreBind失败，记录冲突
-			sched.nodeHistoryManager.RecordConflict(scheduleResult.SuggestedHost)
+			sched.recordBindingConflict(scheduleResult.SuggestedHost)
 
 			// 如果有候选节点，尝试候选节点
 			if len(scheduleResult.CandidateNodes) > 1 && nextNum <= 2 {
@@ -431,7 +433,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 		// 如果首选节点绑定失败。
 		if err != nil {
 			// 绑定失败，记录冲突
-			sched.nodeHistoryManager.RecordConflict(bindingNode)
+			sched.recordBindingConflict(bindingNode)
 			// 记录日志，表示首选节点绑定失败，将尝试候选节点。
 			klog.InfoS("Binding failed for primary node, trying candidate nodes",
 				"pod", klog.KObj(assumedPod),
@@ -477,7 +479,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 				if assumeErr := sched.Cache.AssumePod(assumedPod); assumeErr != nil {
 					// 如果假设失败，记录错误并记录冲突。
 					klog.ErrorS(assumeErr, "Scheduler cache AssumePod failed for candidate node", "node", bindingNode)
-					sched.nodeHistoryManager.RecordConflict(bindingNode)
+					sched.recordBindingConflict(bindingNode)
 					continue // 继续尝试下一个候选节点。
 				}
 
@@ -489,7 +491,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 					if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 						klog.ErrorS(forgetErr, "scheduler cache ForgetPod failed")
 					}
-					sched.nodeHistoryManager.RecordConflict(bindingNode)
+					sched.recordBindingConflict(bindingNode)
 					continue
 				}
 
@@ -501,7 +503,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 					if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 						klog.ErrorS(forgetErr, "scheduler cache ForgetPod failed")
 					}
-					sched.nodeHistoryManager.RecordConflict(bindingNode)
+					sched.recordBindingConflict(bindingNode)
 					continue
 				}
 
@@ -514,7 +516,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 						if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 							klog.ErrorS(forgetErr, "scheduler cache ForgetPod failed")
 						}
-						sched.nodeHistoryManager.RecordConflict(bindingNode)
+						sched.recordBindingConflict(bindingNode)
 						continue
 					}
 				}
@@ -525,7 +527,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 					if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 						klog.ErrorS(forgetErr, "scheduler cache ForgetPod failed")
 					}
-					sched.nodeHistoryManager.RecordConflict(bindingNode)
+					sched.recordBindingConflict(bindingNode)
 					continue
 				}
 
@@ -533,7 +535,7 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 				// 尝试将 Pod 绑定到当前候选节点。
 				if bindErr := sched.bind(bindingCycleCtx, fwk, assumedPod, bindingNode, state); bindErr != nil {
 					// 如果绑定失败，记录冲突，运行 Unreserve 清理，移除 Pod，然后继续尝试下一个候选节点。
-					sched.nodeHistoryManager.RecordConflict(bindingNode)
+					sched.recordBindingConflict(bindingNode)
 					fwk.RunReservePluginsUnreserve(bindingCycleCtx, state, assumedPod, bindingNode)
 					if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 						klog.ErrorS(forgetErr, "scheduler cache ForgetPod failed")
@@ -553,7 +555,9 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 
 			// 检查是否在任何节点上成功绑定。
 			if !bound {
-				// 所有候选节点都失败了
+				// 所有候选节点都失败了，上报失败结果到 ParSync
+				sched.reportBindingResult(pod, bindingNode, -1, false, len(scheduleResult.CandidateNodes))
+
 				// 记录调度错误指标。
 				metrics.PodScheduleError(fwk.ProfileName(), metrics.SinceInSeconds(start))
 				// 运行 Unreserve 清理最后尝试的节点。
@@ -571,8 +575,19 @@ func (sched *Scheduler) scheduleOne(ctx context.Context) {
 			}
 		}
 
-		// 绑定成功，记录成功统计
-		sched.nodeHistoryManager.RecordSuccess(bindingNode)
+		// 绑定成功，计算绑定使用了第几个候选 (bindingRank)
+		bindingRank := 0
+		for idx, c := range scheduleResult.CandidateNodes {
+			if c.Name == bindingNode {
+				bindingRank = idx
+				break
+			}
+		}
+		// 记录成功统计到 statsCache
+		sched.recordBindingSuccess(bindingNode, bindingRank)
+		// 上报绑定结果到 ParSync（如果启用）
+		sched.reportBindingResult(pod, bindingNode, bindingRank, true, bindingRank+1)
+
 		// 计算 nodeResourceString 可能比较耗时。如果 klog 详细程度低于 2，则避免计算。
 		klog.V(2).InfoS("Successfully bound pod to node", "pod", klog.KObj(pod), "node", bindingNode, "evaluatedNodes", scheduleResult.EvaluatedNodes, "feasibleNodes", scheduleResult.FeasibleNodes)
 		// 记录 Pod 成功调度的指标。
@@ -672,53 +687,33 @@ func (sched *Scheduler) schedulePod(ctx context.Context, fwk framework.Framework
 		return result, err
 	}
 
-	// 选择多个候选节点（最多保留前5个）
-	maxCandidates := 5
-	candidateNodes, err := selectCandidateNodes(priorityList, maxCandidates)
+	// 候选选择：enableMultiCandidate 时使用 scheduler-lib 的 CandidateSelector
+	var schedResult ScheduleResult
+	if sched.enableMultiCandidate {
+		schedResult, err = sched.selectCandidatesWithParSync(pod, priorityList, diagnosis)
+	} else {
+		schedResult, err = sched.selectCandidatesDefault(pod, priorityList, diagnosis)
+	}
 	if err != nil {
 		return result, err
 	}
 
-	// 计算每个候选节点的采纳概率
-	for i := range candidateNodes {
-		candidateNodes[i].AdoptionProbability = sched.nodeHistoryManager.CalculateAdoptionProbability(
-			candidateNodes[i].Name,
-			candidateNodes[i].Score,
-		)
-	}
-
-	// 根据累积概率选择主节点和备选节点
-	// 逻辑：
-	// - 第一个节点的采纳率为 p1，有 p1 的概率直接 reserve 第一个节点
-	// - 如果第一个节点没有被选中，第二个节点的采纳率为 p2，有 (1-p1)*p2 的概率 reserve 第二个节点
-	// - 如果前两个都没被选中，第三个节点的采纳率为 p3，有 (1-p1)*(1-p2)*p3 的概率 reserve 第三个节点
-	// - 总共会选取三个备选节点（包括主节点）
-	const maxSelectedCandidates = 3
-	selectedCandidates := sched.selectNodesByCumulativeProbability(candidateNodes, maxSelectedCandidates, pod)
-
-	// 确定主节点（第一个被选中的节点）
-	selectedHost := selectedCandidates[0].Name
-	candidateNodes = selectedCandidates
-
 	// 构建候选节点名称列表用于日志
-	candidateNames := make([]string, len(candidateNodes))
-	for i, c := range candidateNodes {
+	candidateNames := make([]string, len(schedResult.CandidateNodes))
+	for i, c := range schedResult.CandidateNodes {
 		candidateNames[i] = c.Name
 	}
-	klog.V(4).InfoS("Selected candidate nodes based on cumulative adoption probability",
+	klog.V(4).InfoS("Selected candidate nodes",
 		"pod", klog.KObj(pod),
-		"selectedNode", selectedHost,
-		"candidateCount", len(candidateNodes),
-		"candidates", candidateNames)
+		"selectedNode", schedResult.SuggestedHost,
+		"candidateCount", len(schedResult.CandidateNodes),
+		"candidates", candidateNames,
+		"multiCandidateEnabled", sched.enableMultiCandidate,
+		"parSyncEnabled", sched.enableParSync)
 
 	trace.Step("Prioritizing done")
 
-	return ScheduleResult{
-		SuggestedHost:  selectedHost,
-		CandidateNodes: candidateNodes,
-		EvaluatedNodes: len(feasibleNodes) + len(diagnosis.NodeToStatusMap),
-		FeasibleNodes:  len(feasibleNodes),
-	}, nil
+	return schedResult, nil
 }
 
 // Filters the nodes to find the ones that fit the pod based on the framework
@@ -1111,52 +1106,6 @@ func selectHost(nodeScoreList framework.NodeScoreList) (string, error) {
 	return selected, nil
 }
 
-// selectCandidateNodes 选择多个候选节点（按得分从高到低排序）
-// maxCandidates 指定最多返回多少个候选节点
-func selectCandidateNodes(nodeScoreList framework.NodeScoreList, maxCandidates int) ([]CandidateNode, error) {
-	// 检查输入的节点评分列表是否为空。
-	if len(nodeScoreList) == 0 {
-		// 如果列表为空，则返回错误。
-		return nil, fmt.Errorf("empty priorityList")
-	}
-
-	// 创建一个新切片来存储排序后的节点列表，避免修改原始列表。
-	// 切片的长度与原始列表相同。
-	sortedList := make(framework.NodeScoreList, len(nodeScoreList))
-	// 将原始列表的内容复制到新的切片中。
-	copy(sortedList, nodeScoreList)
-	// 使用 sort.Slice 对新切片进行排序。
-	// 排序规则是按 Score 从高到低排序（i.Score > j.Score）。
-	sort.Slice(sortedList, func(i, j int) bool {
-		return sortedList[i].Score > sortedList[j].Score
-	})
-
-	// 确定要返回的候选节点数量。
-	// 默认情况下，候选数量是排序后列表的长度。
-	candidateCount := len(sortedList)
-	// 如果指定了 maxCandidates（大于0），并且排序后列表的长度超过了 maxCandidates，
-	// 则将候选数量限制为 maxCandidates。
-	if maxCandidates > 0 && candidateCount > maxCandidates {
-		candidateCount = maxCandidates
-	}
-
-	// 创建一个切片来存储最终的候选节点。
-	// 切片的类型是 []CandidateNode，容量预设为 candidateCount 以提高效率。
-	candidates := make([]CandidateNode, 0, candidateCount)
-	// 遍历排序后列表的前 candidateCount 个元素。
-	for i := 0; i < candidateCount; i++ {
-		// 将每个节点的 Name 和 Score 封装成 CandidateNode 结构体，
-		// 并追加到 candidates 切片中。
-		candidates = append(candidates, CandidateNode{
-			Name:  sortedList[i].Name,  // 节点名称
-			Score: sortedList[i].Score, // 节点分数
-		})
-	}
-
-	// 返回包含最高分节点的候选列表和 nil 错误。
-	return candidates, nil
-}
-
 // assume signals to the cache that a pod is already in the cache, so that binding can be asynchronous.
 // assume modifies `assumed`.
 func (sched *Scheduler) assume(assumed *v1.Pod, host string) error {
@@ -1314,7 +1263,7 @@ func (sched *Scheduler) tryCandidateNodesForReserve(
 				"pod", klog.KObj(assumedPod),
 				"node", candidateNode,
 				"error", assumeErr)
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			continue
 		}
 
@@ -1325,7 +1274,7 @@ func (sched *Scheduler) tryCandidateNodesForReserve(
 			if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 				klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 			}
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			klog.V(4).InfoS("Reserve failed for candidate node",
 				"pod", klog.KObj(assumedPod),
 				"node", candidateNode)
@@ -1340,7 +1289,7 @@ func (sched *Scheduler) tryCandidateNodesForReserve(
 			if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 				klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 			}
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			klog.V(4).InfoS("Permit failed for candidate node",
 				"pod", klog.KObj(assumedPod),
 				"node", candidateNode,
@@ -1388,7 +1337,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 				"pod", klog.KObj(assumedPod),
 				"node", candidateNode,
 				"error", assumeErr)
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			continue
 		}
 
@@ -1398,7 +1347,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 			if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 				klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 			}
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			continue
 		}
 
@@ -1410,7 +1359,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 			if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 				klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 			}
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			continue
 		}
 
@@ -1423,7 +1372,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 				if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 					klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 				}
-				sched.nodeHistoryManager.RecordConflict(candidateNode)
+				sched.recordBindingConflict(candidateNode)
 				continue
 			}
 		}
@@ -1434,7 +1383,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 			if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 				klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 			}
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			continue
 		}
 
@@ -1444,7 +1393,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 			if forgetErr := sched.Cache.ForgetPod(assumedPod); forgetErr != nil {
 				klog.ErrorS(forgetErr, "Scheduler cache ForgetPod failed")
 			}
-			sched.nodeHistoryManager.RecordConflict(candidateNode)
+			sched.recordBindingConflict(candidateNode)
 			continue
 		}
 
@@ -1452,7 +1401,7 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 		klog.V(2).InfoS("Successfully bound to candidate node",
 			"pod", klog.KObj(assumedPod),
 			"node", candidateNode)
-		sched.nodeHistoryManager.RecordSuccess(candidateNode)
+		sched.recordBindingSuccess(candidateNode, i)
 		metrics.PodScheduled(fwk.ProfileName(), metrics.SinceInSeconds(startTime))
 		metrics.PodSchedulingAttempts.Observe(float64(podInfo.Attempts))
 		metrics.PodSchedulingDuration.WithLabelValues(getAttemptsLabel(podInfo)).Observe(metrics.SinceInSeconds(podInfo.InitialAttemptTimestamp))
@@ -1462,106 +1411,6 @@ func (sched *Scheduler) tryCandidateNodesForPreBind(
 
 	// 所有候选节点都失败
 	return false, "", i
-}
-
-// selectNodesByCumulativeProbability 根据累积概率选择节点
-// 逻辑：
-// - 第一个节点的采纳率为 p1，有 p1 的概率直接 reserve 第一个节点
-// - 如果第一个节点没有被选中（概率 1-p1），第二个节点的采纳率为 p2，有 (1-p1)*p2 的概率 reserve 第二个节点
-// - 如果前两个都没被选中，第三个节点的采纳率为 p3，有 (1-p1)*(1-p2)*p3 的概率 reserve 第三个节点
-// - 最多返回 maxCandidates 个候选节点（包括主节点）
-// 如果所有节点都没有被选中，则fallback到第一个节点
-func (sched *Scheduler) selectNodesByCumulativeProbability(
-	candidateNodes []CandidateNode,
-	maxCandidates int,
-	pod *v1.Pod,
-) []CandidateNode {
-	if len(candidateNodes) == 0 {
-		return candidateNodes
-	}
-
-	// 限制候选节点数量
-	if len(candidateNodes) > maxCandidates {
-		candidateNodes = candidateNodes[:maxCandidates]
-	}
-
-	// 生成一个随机数用于选择
-	randomValue := rand.Float64()
-	klog.V(5).InfoS("Selecting nodes by cumulative probability",
-		"pod", klog.KObj(pod),
-		"randomValue", randomValue,
-		"candidateCount", len(candidateNodes))
-
-	// 计算累积概率并选择节点
-	var selectedNodes []CandidateNode
-	cumulativeProb := 0.0
-	selectedIndex := -1
-
-	for i := 0; i < len(candidateNodes) && i < maxCandidates; i++ {
-		p := candidateNodes[i].AdoptionProbability
-
-		// 计算当前节点的累积概率
-		// 节点1: p1
-		// 节点2: p1 + (1-p1)*p2
-		// 节点3: p1 + (1-p1)*p2 + (1-p1)*(1-p2)*p3
-		if i == 0 {
-			cumulativeProb = p
-		} else {
-			// 计算前面所有节点都不被选中的概率
-			prevNotSelectedProb := 1.0
-			for j := 0; j < i; j++ {
-				prevNotSelectedProb *= (1.0 - candidateNodes[j].AdoptionProbability)
-			}
-			cumulativeProb += prevNotSelectedProb * p
-		}
-
-		// 检查随机数是否落在当前节点的概率区间内
-		if randomValue < cumulativeProb {
-			selectedIndex = i
-			klog.V(4).InfoS("Node selected by cumulative probability",
-				"pod", klog.KObj(pod),
-				"node", candidateNodes[i].Name,
-				"adoptionProbability", p,
-				"cumulativeProbability", cumulativeProb,
-				"randomValue", randomValue,
-				"index", i)
-			break
-		}
-
-		klog.V(5).InfoS("Node not selected in cumulative probability check",
-			"pod", klog.KObj(pod),
-			"node", candidateNodes[i].Name,
-			"adoptionProbability", p,
-			"cumulativeProbability", cumulativeProb,
-			"randomValue", randomValue,
-			"index", i)
-	}
-
-	// 如果没有节点被选中，fallback到第一个节点
-	if selectedIndex == -1 {
-		selectedIndex = 0
-		klog.V(4).InfoS("No node selected by cumulative probability, falling back to first node",
-			"pod", klog.KObj(pod),
-			"fallbackNode", candidateNodes[0].Name,
-			"randomValue", randomValue,
-			"cumulativeProbability", cumulativeProb)
-	}
-
-	// 构建返回的候选节点列表
-	// 主节点是选中的节点，然后按顺序添加其他节点（最多 maxCandidates 个）
-	selectedNodes = make([]CandidateNode, 0, maxCandidates)
-
-	// 首先添加选中的节点作为主节点
-	selectedNodes = append(selectedNodes, candidateNodes[selectedIndex])
-
-	// 然后按顺序添加其他节点作为备选（不包括已选中的节点）
-	for i := 0; i < len(candidateNodes) && len(selectedNodes) < maxCandidates; i++ {
-		if i != selectedIndex {
-			selectedNodes = append(selectedNodes, candidateNodes[i])
-		}
-	}
-
-	return selectedNodes
 }
 
 // cancelPermitWait 取消 Pod 的 Permit Wait 状态

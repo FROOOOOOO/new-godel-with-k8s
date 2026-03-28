@@ -21,16 +21,23 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
 	//------------------------------------------
+	"github.com/kubewharf/godel-scheduler-api/pkg/apis/scheduling/v1alpha1"
 	godelclient "github.com/kubewharf/godel-scheduler-api/pkg/client/clientset/versioned"
 	crdinformers "github.com/kubewharf/godel-scheduler-api/pkg/client/informers/externalversions"
-	commoncache "k8s.io/kubernetes/godel-pkg/common/cache"
 	"k8s.io/apimachinery/pkg/util/clock"
+	"k8s.io/client-go/tools/events"
+	commoncache "k8s.io/kubernetes/godel-pkg/common/cache"
 	"k8s.io/kubernetes/godel-pkg/scheduler/apis/config"
 	godelcache "k8s.io/kubernetes/godel-pkg/scheduler/cache"
-	"k8s.io/client-go/tools/events"
 	godelutil "k8s.io/kubernetes/godel-pkg/util"
-	"github.com/kubewharf/godel-scheduler-api/pkg/apis/scheduling/v1alpha1"
+
+	// ParSync integration
+	paraschedclientset "github.com/frooooooo/para-sched-api/generated/clientset/versioned"
+	paraschedinformers "github.com/frooooooo/para-sched-api/generated/informers/externalversions"
+	parasched "k8s.io/kubernetes/pkg/scheduler/para-sched"
+
 	//-------------------------------------------
 
 	v1 "k8s.io/api/core/v1"
@@ -56,8 +63,9 @@ import (
 	frameworkruntime "k8s.io/kubernetes/pkg/scheduler/framework/runtime"
 	internalcache "k8s.io/kubernetes/pkg/scheduler/internal/cache"
 	cachedebugger "k8s.io/kubernetes/pkg/scheduler/internal/cache/debugger"
-	"k8s.io/kubernetes/pkg/scheduler/internal/nodehistory"
 	internalqueue "k8s.io/kubernetes/pkg/scheduler/internal/queue"
+
+	libstats "github.com/frooooooo/scheduler-lib/stats"
 	"k8s.io/kubernetes/pkg/scheduler/metrics"
 	"k8s.io/kubernetes/pkg/scheduler/profile"
 )
@@ -253,9 +261,10 @@ func (sched *Scheduler) onSchedulerUpdate(oldObj, newObj interface{}) {
 	//	func(dataSet ScheduleDataSet) {},
 	//)
 }
+
 //-----------------------------------------------------------
 
-//-=-------------------------------------------
+// -=-------------------------------------------
 type GodelschedulerOptions struct {
 	defaultProfile     *config.GodelSchedulerProfile
 	subClusterProfiles map[string]config.GodelSchedulerProfile
@@ -268,6 +277,7 @@ var defaultGodelSchedulerOptions = GodelschedulerOptions{
 	renewInterval: config.DefaultRenewIntervalInSeconds,
 	subClusterKey: config.DefaultSubClusterKey,
 }
+
 //-------------------------------------------
 
 const (
@@ -311,10 +321,8 @@ type Scheduler struct {
 	// mayHasPreemption 标记此调度器实例是否可能执行抢占（Preemption）操作。
 	mayHasPreemption bool
 
-
 	// schedulerMaintainer 是一个状态维护器，负责维护和更新调度器自身的状态。
 	schedulerMaintainer StatusMaintainer
-
 
 	// recorder 是事件记录器，用于向 Kubernetes API Server 发送调度器相关的事件。
 	// 根据 KEP 383，这应该是新的 events.k8s.io/v1 API 的适配器。
@@ -359,8 +367,14 @@ type Scheduler struct {
 
 	nextStartNodeIndex int
 
-	// nodeHistoryManager 管理节点的历史统计信息（成功率、冲突次数、新鲜度等）
-	nodeHistoryManager *nodehistory.NodeHistoryManager
+	// statsCache 采纳统计缓存（来自 scheduler-lib），替代原有 nodeHistoryManager。
+	// 始终存在（即使未启用多候选），用于记录绑定成功/失败统计。
+	statsCache *libstats.AdoptionStatsCache
+
+	// Multi-candidate / ParSync integration (orthogonal features)
+	parSyncClient        *parasched.ParSyncClient
+	enableMultiCandidate bool // 多候选选择（可独立于 ParSync 使用）
+	enableParSync        bool // 分区同步（可独立于多候选使用）
 }
 
 type schedulerOptions struct {
@@ -507,9 +521,14 @@ var defaultSchedulerOptions = schedulerOptions{
 // New returns a Scheduler
 func New(
 	godelSchedulerName string, // Godel 调度器的名称（可能用于区分不同的调度器实例）
-	schedulerName *string,     // 调度器的名称指针
+	schedulerName *string, // 调度器的名称指针
 	crdClient godelclient.Interface, // Godel 自定义资源定义的客户端
 	crdInformerFactory crdinformers.SharedInformerFactory, // Godel CRD 的 Informer 工厂
+	// ParSync parameters
+	parSchedClient paraschedclientset.Interface, // para-sched-api 客户端（nil 则不启用 ParSync）
+	parSchedInformerFactory paraschedinformers.SharedInformerFactory, // para-sched-api Informer 工厂
+	schedConfig *config.GodelSchedulerConfiguration, // 包含 ParSync and multi-candidate 配置字段
+	// end ParSync parameters
 	client clientset.Interface,
 	informerFactory informers.SharedInformerFactory,
 	dynInformerFactory dynamicinformer.DynamicSharedInformerFactory,
@@ -527,7 +546,7 @@ func New(
 		opt(&options)
 	}
 	//--------------------------------------------------
-	Godeloptions:=defaultGodelSchedulerOptions
+	Godeloptions := defaultGodelSchedulerOptions
 	globalClock := clock.RealClock{}
 	podLister := informerFactory.Core().V1().Pods().Lister()
 	podInformer := informerFactory.Core().V1().Pods()
@@ -538,13 +557,13 @@ func New(
 	//-----------------------------------------------
 	//这个组件暂时没看到具体的作用是什么，也许可以删去
 	handlerWrapper := commoncache.MakeCacheHandlerWrapper().
-	ComponentName(godelSchedulerName).
-	SchedulerType(*schedulerName).
-	PodAssumedTTL(15 * time.Minute). // Pod 假定（assumed）状态的 TTL
-	Period(10 * time.Second).        // 缓存定期同步周期
-	StopCh(stopEverything).
-	PodLister(podLister).
-	PodInformer(podInformer)
+		ComponentName(godelSchedulerName).
+		SchedulerType(*schedulerName).
+		PodAssumedTTL(15 * time.Minute). // Pod 假定（assumed）状态的 TTL
+		Period(10 * time.Second).        // 缓存定期同步周期
+		StopCh(stopEverything).
+		PodLister(podLister).
+		PodInformer(podInformer)
 	//-----------------------------------------------
 
 	if options.applyDefaultProfile {
@@ -568,7 +587,6 @@ func New(
 	if err != nil {
 		return nil, fmt.Errorf("couldn't build extenders: %w", err)
 	}
-
 
 	// The nominator will be passed all the way to framework instantiation.
 	nominator := internalqueue.NewPodNominator(podLister)
@@ -623,24 +641,117 @@ func New(
 		snapshot,
 		options.percentageOfNodesToScore,
 	)
-		//---------------------------------------
-		//为调度器添加一些额外的属性
-	sched.Name=godelSchedulerName
-	sched.SchedulerName=schedulerName
-	sched.commonCache=godelcache.New(handlerWrapper.Obj())
-	sched.mayHasPreemption=false
-	sched.schedulerMaintainer=NewSchedulerStatusMaintainer(globalClock, crdClient, godelSchedulerName, Godeloptions.renewInterval)
-	sched.podLister=podLister
-	sched.informerFactory=informerFactory
-	sched.crdInformerFactory=crdInformerFactory
+	//---------------------------------------
+	//为调度器添加一些额外的属性
+	sched.Name = godelSchedulerName
+	sched.SchedulerName = schedulerName
+	sched.commonCache = godelcache.New(handlerWrapper.Obj())
+	sched.mayHasPreemption = false
+	sched.schedulerMaintainer = NewSchedulerStatusMaintainer(globalClock, crdClient, godelSchedulerName, Godeloptions.renewInterval)
+	sched.podLister = podLister
+	sched.informerFactory = informerFactory
+	sched.crdInformerFactory = crdInformerFactory
 	// 对配置器创建的调度器实例进行额外的调整。
 	sched.StopEverything = stopEverything // 设置停止信号通道。
 	sched.client = client                 // 设置 API 客户端。
 	//---------------------------------------
 
-//addAllEventHandlers中1.添加了如何处理自定义的scheduler资源类型
-//2.修改了一下pod资源的过滤函数，避免将经过dispatcher处理后的pod被过滤掉
+	//addAllEventHandlers 中
+	// 1.添加了如何处理自定义的 scheduler 资源类型
+	// 2.修改了 pod 资源的过滤函数，避免将经过 dispatcher 处理后的 pod 被过滤掉
 	addAllEventHandlers(sched, informerFactory, dynInformerFactory, unionedGVKs(clusterEventMap), crdInformerFactory)
+
+	// ---- Multi-Candidate / ParSync integration (orthogonal) ----
+	if schedConfig != nil {
+		wantMultiCandidate := schedConfig.EnableMultiCandidate
+		wantParSync := schedConfig.EnableParSync
+		hasParSchedAPI := parSchedClient != nil && parSchedInformerFactory != nil
+
+		// ParSync 需要 para-sched-api；多候选可以不需要（本地模式）
+		if wantParSync && !hasParSchedAPI {
+			klog.Warningf("EnableParSync=true but para-sched-api client is nil, disabling ParSync")
+			wantParSync = false
+		}
+
+		// 从配置构建多候选详细参数
+		mcDetail := parasched.MultiCandidateDetailConfig{
+			DefaultK:                 schedConfig.CandidateDefaultK,
+			MinCandidates:            schedConfig.CandidateMinCount,
+			MaxCandidates:            schedConfig.CandidateMaxCount,
+			ScoreThreshold:           schedConfig.CandidateScoreThreshold,
+			MinScoreDiff:             schedConfig.CandidateMinScoreDiff,
+			EnableProbabilityRanking: schedConfig.CandidateEnableProbabilityRanking,
+			EnableDynamicK:           schedConfig.CandidateEnableDynamicK,
+			HighPriorityExtraK:       schedConfig.CandidateHighPriorityExtraK,
+			SelectionStrategy:        schedConfig.CandidateSelectionStrategy,
+		}
+
+		if wantParSync {
+			// ParSync 模式：创建 ParSyncClient（含分区同步、可选候选选择器）
+			parSyncName := schedConfig.ParSyncSchedulerName
+			if parSyncName == "" {
+				parSyncName = godelSchedulerName
+			}
+
+			heartbeatSec := schedConfig.ParSyncHeartbeatSeconds
+			if heartbeatSec <= 0 {
+				heartbeatSec = config.DefaultParSyncHeartbeatSeconds
+			}
+			reportSec := schedConfig.ParSyncReportSeconds
+			if reportSec <= 0 {
+				reportSec = config.DefaultParSyncReportSeconds
+			}
+
+			psc := parasched.NewParSyncClient(
+				parasched.ClientConfig{
+					SchedulerName:        parSyncName,
+					HeartbeatInterval:    time.Duration(heartbeatSec) * time.Second,
+					ReportInterval:       time.Duration(reportSec) * time.Second,
+					EnableMultiCandidate: wantMultiCandidate,
+					EnableParSync:        wantParSync,
+					MultiCandidateConfig: mcDetail,
+				},
+				parSchedClient,
+				parSchedInformerFactory,
+			)
+
+			sched.parSyncClient = psc
+			sched.enableParSync = true
+			sched.enableMultiCandidate = wantMultiCandidate
+
+			// 设置分区状态同步回调
+			psc.SetStateSyncFunc(sched.syncPartitionState)
+
+			klog.InfoS("ParSync integration enabled",
+				"schedulerName", parSyncName,
+				"enableMultiCandidate", wantMultiCandidate,
+				"enableParSync", wantParSync,
+				"heartbeatInterval", heartbeatSec,
+				"reportInterval", reportSec)
+
+		} else if wantMultiCandidate {
+			// 仅多候选模式：创建一个本地 ParSyncClient（无 CRD 交互，仅本地 CandidateSelector + StatsCache）
+			psc := parasched.NewLocalOnlyClient(parasched.ClientConfig{
+				EnableMultiCandidate: true,
+				EnableParSync:        false,
+				MultiCandidateConfig: mcDetail,
+			})
+
+			sched.parSyncClient = psc
+			sched.enableMultiCandidate = true
+
+			klog.InfoS("Multi-candidate enabled (local mode, no ParSync)",
+				"defaultK", mcDetail.DefaultK,
+				"minCandidates", mcDetail.MinCandidates,
+				"maxCandidates", mcDetail.MaxCandidates,
+				"scoreThreshold", mcDetail.ScoreThreshold,
+				"minScoreDiff", mcDetail.MinScoreDiff)
+
+		} else {
+			klog.InfoS("Multi-candidate and ParSync both disabled, using original scheduling logic")
+		}
+	}
+	// ---- end Multi-Candidate / ParSync integration ----
 
 	return sched, nil
 }
@@ -649,9 +760,28 @@ func New(
 func (sched *Scheduler) Run(ctx context.Context) {
 	//启动schedulerMaintainer，为了向dispatcher提交自身scheduler信息
 	go sched.schedulerMaintainer.Run(sched.StopEverything)
+
+	// 启动 ParSync 客户端（ParSync 模式需要 Start；纯多候选本地模式无需 Start）
+	if sched.enableParSync && sched.parSyncClient != nil {
+		if err := sched.parSyncClient.Start(ctx); err != nil {
+			klog.ErrorS(err, "Failed to start ParSync client, falling back to default mode")
+			sched.enableParSync = false
+			sched.enableMultiCandidate = false
+		} else {
+			klog.InfoS("ParSync client started successfully")
+			// 确保所有已知节点都注册到分区管理器
+			sched.ensureNodesInPartitionManager()
+		}
+	}
+
 	sched.SchedulingQueue.Run()
 	wait.UntilWithContext(ctx, sched.scheduleOne, 0)
 	sched.SchedulingQueue.Close()
+
+	// 停止 ParSync 客户端
+	if sched.parSyncClient != nil {
+		sched.parSyncClient.Stop()
+	}
 }
 
 // MakeDefaultErrorFunc construct a function to handle pod scheduler error
@@ -793,7 +923,7 @@ func newScheduler(
 		client:                   client,
 		nodeInfoSnapshot:         nodeInfoSnapshot,
 		percentageOfNodesToScore: percentageOfNodesToScore,
-		nodeHistoryManager:       nodehistory.NewNodeHistoryManager(),
+		statsCache:               libstats.NewAdoptionStatsCache(libstats.DefaultStatsConfig()),
 	}
 	sched.SchedulePod = sched.schedulePod
 	return &sched

@@ -114,10 +114,7 @@ func (sched *Scheduler) deleteNodeFromCache(obj interface{}) {
 	if err := sched.Cache.RemoveNode(node); err != nil {
 		klog.ErrorS(err, "Scheduler cache RemoveNode failed")
 	}
-	// 清理节点的历史统计信息
-	if sched.nodeHistoryManager != nil {
-		sched.nodeHistoryManager.RemoveNode(node.Name)
-	}
+	// statsCache 中的节点统计会自然衰减，无需显式删除
 }
 
 func (sched *Scheduler) addPodToSchedulingQueue(obj interface{}) {

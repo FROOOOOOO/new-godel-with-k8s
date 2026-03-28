@@ -83,6 +83,13 @@ func StartScheduler(clientSet clientset.Interface, kubeConfig *restclient.Config
 	evtBroadcaster.StartRecordingToSink(ctx.Done())
 
 	sched, err := scheduler.New(
+		"",   // godelSchedulerName
+		nil,  // schedulerName
+		nil,  // crdClient
+		nil,  // crdInformerFactory
+		nil,  // parSchedClient
+		nil,  // parSchedInformerFactory
+		nil,  // parSyncConfig
 		clientSet,
 		informerFactory,
 		nil,
@@ -412,6 +419,13 @@ func InitTestSchedulerWithOptions(
 
 	opts = append(opts, scheduler.WithKubeConfig(testCtx.KubeConfig))
 	testCtx.Scheduler, err = scheduler.New(
+		"",   // godelSchedulerName
+		nil,  // schedulerName
+		nil,  // crdClient
+		nil,  // crdInformerFactory
+		nil,  // parSchedClient
+		nil,  // parSchedInformerFactory
+		nil,  // parSyncConfig
 		testCtx.ClientSet,
 		testCtx.InformerFactory,
 		testCtx.DynInformerFactory,

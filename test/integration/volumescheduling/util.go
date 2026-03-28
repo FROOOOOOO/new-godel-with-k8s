@@ -113,6 +113,13 @@ func initTestSchedulerWithOptions(
 
 	var err error
 	testCtx.scheduler, err = scheduler.New(
+		"",   // godelSchedulerName
+		nil,  // schedulerName
+		nil,  // crdClient
+		nil,  // crdInformerFactory
+		nil,  // parSchedClient
+		nil,  // parSchedInformerFactory
+		nil,  // parSyncConfig
 		testCtx.clientSet,
 		testCtx.informerFactory,
 		nil,
